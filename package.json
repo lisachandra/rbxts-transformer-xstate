@@ -1,6 +1,7 @@
 {
 	"name": "rbxts-transformer-xstate",
 	"version": "1.0.0",
+	"main": "out/index.js",
 	"scripts": {
 		"lint": "eslint --cache --quiet",
 		"changeset": "changeset",

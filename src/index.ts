@@ -1,326 +1,397 @@
 import * as ts from "typescript";
 
 /**
- * Helper function to determine if a CallExpression represents an XState
- * `createMachine` call. This includes direct calls like `createMachine(...)`
- * and chained calls like `setup({}).createMachine(...)`.
+ * Checks if a specific leading comment is present on a given node. This
+ * function looks for single-line (`//`) and multi-line (`/* ... * /`)
+ * comments.
  *
- * @param callExpression The CallExpression node to check.
- * @returns True if it's an XState createMachine call, false otherwise.
+ * @param sourceFile The source file to read comments from (should always have
+ *   .text).
+ * @param node The AST node to check.
+ * @param commentText The text to search for within the comments.
+ * @returns True if the comment text is found, false otherwise.
  */
-function isCreateMachineCallExpression(callExpression: ts.CallExpression): boolean {
-	// Case 1: Direct `createMachine(...)` call
-	if (
-		ts.isIdentifier(callExpression.expression) &&
-		callExpression.expression.text === "createMachine"
-	) {
-		return true;
+function hasSpecificLeadingComment(
+	sourceFile: ts.SourceFile,
+	node: ts.Node,
+	commentText: string,
+): boolean {
+	if (!node) return false;
+
+	// Defensive check: Ensure sourceFile and its text are available
+	if (!sourceFile || !sourceFile.text) {
+		return false;
 	}
-	// Case 2: `setup({}).createMachine(...)` call
-	else if (
-		ts.isPropertyAccessExpression(callExpression.expression) &&
-		ts.isIdentifier(callExpression.expression.name) &&
-		callExpression.expression.name.text === "createMachine" &&
-		ts.isCallExpression(callExpression.expression.expression) && // This checks for `setup()` call
-		ts.isIdentifier(callExpression.expression.expression.expression) &&
-		callExpression.expression.expression.expression.text === "setup"
-	) {
-		return true;
+
+	const comments = ts.getLeadingCommentRanges(sourceFile.text, node.pos);
+	if (comments) {
+		for (const comment of comments) {
+			const currentCommentText = sourceFile.text.substring(comment.pos, comment.end);
+			if (currentCommentText.includes(commentText)) {
+				return true;
+			}
+		}
 	}
 	return false;
 }
 
 /**
- * Recursively processes an XState `states` object (or an object whose
- * properties are state definitions) to inject an `_order_` property into its
- * immediate child state definition objects. It also recursively processes any
- * nested `states` objects found within those child definitions.
+ * Checks for a specific comment on a target node or any of its "statement-like"
+ * ancestors. This is crucial for handling comments placed on
+ * VariableStatements, ExpressionStatements, etc., that apply to the expression
+ * or declaration within them.
  *
- * This function expects its `statesObjectLiteral` parameter to be an object
- * literal whose direct properties are individual state definitions (e.g., `{
- * one: { ... }, two: { ... } }`).
- *
- * @param statesObjectLiteral The `ts.ObjectLiteralExpression` representing a
- *   'states' object.
- * @param factory The NodeFactory for creating AST nodes.
- * @returns A new `ts.ObjectLiteralExpression` with `_order_` properties
- *   injected.
+ * @param mainSourceFile The main source file being transformed.
+ * @param node The AST node to check.
+ * @param commentText The text to search for within the comments.
+ * @returns True if the comment text is found on the node or a relevant
+ *   ancestor, false otherwise.
  */
-function processStatesObjectForOrder(
-	statesObjectLiteral: ts.ObjectLiteralExpression,
-	factory: ts.NodeFactory,
-): ts.ObjectLiteralExpression {
-	const finalStateProperties: ts.ObjectLiteralElementLike[] = [];
-	let currentOrder = 0;
-
-	// Iterate through the properties of the current 'states' object (e.g., 'one', 'seven')
-	for (const stateProperty of statesObjectLiteral.properties) {
-		// Ensure it's a property assignment like `stateName: { ... }` where `stateName` maps to an object literal
-		if (
-			ts.isPropertyAssignment(stateProperty) &&
-			ts.isIdentifier(stateProperty.name) &&
-			ts.isObjectLiteralExpression(stateProperty.initializer)
-		) {
-			// This is a state definition (e.g., `one: { initial: "two", states: { ... } }`)
-			const stateDefinitionLiteral = stateProperty.initializer;
-			const newStateDefProperties: ts.ObjectLiteralElementLike[] = [];
-			let nestedStatesProp: ts.PropertyAssignment | undefined;
-
-			// 1. Add the _order_ property first within the state definition object
-			//    using the desired `["_order_" as never]: 0 as never` syntax.
-			newStateDefProperties.push(
-				factory.createPropertyAssignment(
-					factory.createComputedPropertyName(
-						factory.createAsExpression(
-							factory.createStringLiteral("_order_"),
-							factory.createKeywordTypeNode(ts.SyntaxKind.NeverKeyword), // `as never` for property name
-						),
-					),
-					factory.createAsExpression(
-						factory.createNumericLiteral(currentOrder++),
-						factory.createKeywordTypeNode(ts.SyntaxKind.NeverKeyword), // `as never` for value
-					),
-				),
-			);
-
-			// 2. Iterate through the existing properties of the state definition
-			//    and add them to the new list, separating out the 'states' property for recursive processing
-			for (const innerProp of stateDefinitionLiteral.properties) {
-				if (
-					ts.isPropertyAssignment(innerProp) &&
-					ts.isIdentifier(innerProp.name) &&
-					innerProp.name.text === "states" &&
-					ts.isObjectLiteralExpression(innerProp.initializer)
-				) {
-					nestedStatesProp = innerProp; // Store the nested 'states' property
-				} else {
-					newStateDefProperties.push(innerProp); // Add other properties in their original order
-				}
-			}
-
-			// 3. If a nested 'states' property was found, recursively process it and add it last
-			if (nestedStatesProp) {
-				// Recursively call processStatesObjectForOrder on the *value* of the nested 'states' property
-				const transformedNestedStates = processStatesObjectForOrder(
-					nestedStatesProp.initializer as ts.ObjectLiteralExpression,
-					factory,
-				);
-				newStateDefProperties.push(
-					factory.updatePropertyAssignment(
-						nestedStatesProp,
-						nestedStatesProp.name,
-						transformedNestedStates,
-					),
-				);
-			}
-
-			// Create the updated state definition object literal with the new properties
-			const updatedStateDefinitionLiteral = factory.updateObjectLiteralExpression(
-				stateDefinitionLiteral,
-				newStateDefProperties,
-			);
-
-			// Add the updated state property (e.g., `one: { ["_order_" as never]: 0 as never, ...updated content... }`)
-			finalStateProperties.push(
-				factory.updatePropertyAssignment(
-					stateProperty,
-					stateProperty.name,
-					updatedStateDefinitionLiteral,
-				),
-			);
-		} else {
-			// Keep non-state-definition properties (e.g., spread properties or non-object values) as they are
-			finalStateProperties.push(stateProperty);
+function checkCommentsForTarget(
+	mainSourceFile: ts.SourceFile,
+	node: ts.Node,
+	commentText: string,
+): boolean {
+	let current: ts.Node | undefined = node;
+	// Traverse upwards until a logical block boundary (SourceFile, Block, ModuleBlock) is reached.
+	// We also check the SourceFile itself at the end if the comment is at file level.
+	while (
+		current &&
+		!ts.isSourceFile(current) &&
+		!ts.isBlock(current) &&
+		!ts.isModuleBlock(current)
+	) {
+		if (hasSpecificLeadingComment(mainSourceFile, current, commentText)) {
+			return true;
+		}
+		current = current.parent;
+	}
+	// Also check the current node if it happens to be the SourceFile (for file-level comments)
+	if (current && ts.isSourceFile(current)) {
+		if (hasSpecificLeadingComment(mainSourceFile, current, commentText)) {
+			return true;
 		}
 	}
-
-	// Return the updated 'states' object literal
-	return factory.updateObjectLiteralExpression(statesObjectLiteral, finalStateProperties);
+	return false;
 }
 
+// Define an enum or type for tracking state
+type TrackingState = "auto" | "tracked" | "untracked"; // "auto" for default behavior, "tracked" for explicit override, "untracked" for explicit disable
+
 /**
- * Main TypeScript transformer function.
+ * TypeScript transformer that adds `["_order_" as never]: N as never`
+ * properties to state definitions within XState machine configurations.
  *
- * @param program The TypeScript Program instance.
- * @returns A TransformerFactory that can be used by TypeScript.
+ * This transformer supports:
+ *
+ * - `createMachine(...)` calls.
+ * - `setup({}).createMachine(...)` calls.
+ * - Plain object literals explicitly marked with `// @xstate-track` comment.
+ *
+ * Transformation is skipped if `// @xstate-untrack` comment is present.
+ *
+ * @param program The TypeScript program instance.
+ * @returns A TransformerFactory for SourceFile.
  */
 export default function transformer(program: ts.Program): ts.TransformerFactory<ts.SourceFile> {
 	return (context: ts.TransformationContext) => {
-		const factory = context.factory;
+		const { factory } = context;
 
 		/**
-		 * The main visitor function that traverses the AST. It looks for
-		 * VariableStatements, checks for control comments, and applies
-		 * transformations to XState machine definitions or XState-like object
-		 * literals with a 'states' property.
+		 * Creates a `["_order_" as never]: N as never` property assignment
+		 * node.
+		 *
+		 * @param order The numerical order to assign.
+		 * @returns A TypeScript PropertyAssignment node.
 		 */
-		const visitor: ts.Visitor = (node: ts.Node) => {
-			// We are interested in VariableStatement nodes (e.g., `const machine = ...;`)
-			if (ts.isVariableStatement(node)) {
-				const sourceFile = node.getSourceFile();
-				const leadingComments = ts.getLeadingCommentRanges(sourceFile.text, node.pos);
+		function createOrderProperty(order: number): ts.PropertyAssignment {
+			return factory.createPropertyAssignment(
+				factory.createComputedPropertyName(
+					factory.createAsExpression(
+						factory.createStringLiteral("_order_"),
+						factory.createKeywordTypeNode(ts.SyntaxKind.NeverKeyword),
+					),
+				),
+				factory.createAsExpression(
+					factory.createNumericLiteral(String(order)),
+					factory.createKeywordTypeNode(ts.SyntaxKind.NeverKeyword),
+				),
+			);
+		}
 
-				let hasTrackComment = false;
-				let hasUntrackComment = false;
+		/**
+		 * Recursively inserts `_order_` properties into state definition
+		 * objects within a given XState machine configuration object literal.
+		 * This function handles both top-level states and nested states.
+		 *
+		 * @param mainSourceFile The main source file being transformed.
+		 * @param node The object literal representing the machine config or a
+		 *   state definition.
+		 * @param factory The NodeFactory instance.
+		 * @param visitor The main AST visitor function for deep transformation.
+		 * @param context The TransformationContext.
+		 * @param inheritedTrackingState The tracking state inherited from the
+		 *   parent node.
+		 * @returns The transformed object literal with `_order_` properties.
+		 */
+		function insertOrderIntoStates(
+			mainSourceFile: ts.SourceFile,
+			node: ts.ObjectLiteralExpression,
+			factory: ts.NodeFactory,
+			visitor: ts.Visitor,
+			context: ts.TransformationContext,
+			inheritedTrackingState: TrackingState,
+		): ts.ObjectLiteralExpression {
+			// 1. Determine the effective tracking state for THIS specific node (object literal)
+			let localEffectiveTrackingState: TrackingState = inheritedTrackingState;
 
-				// Check for `// @xstate-track-insertion-order` and `// @xstate-untrack-insertion-order` comments
-				if (leadingComments) {
-					for (const comment of leadingComments) {
-						const commentText = sourceFile.text.substring(comment.pos, comment.end);
-						if (commentText.includes("// @xstate-untrack-insertion-order")) {
-							hasUntrackComment = true;
-							break; // Untrack takes precedence, no need to check further
-						}
-						if (commentText.includes("// @xstate-track-insertion-order")) {
-							hasTrackComment = true;
-						}
-					}
-				}
+			// Local comments override inherited state
+			if (checkCommentsForTarget(mainSourceFile, node, "// @xstate-untrack")) {
+				localEffectiveTrackingState = "untracked";
+			} else if (checkCommentsForTarget(mainSourceFile, node, "// @xstate-track")) {
+				localEffectiveTrackingState = "tracked";
+			}
 
-				// If `untrack` comment is present, skip any transformation for this VariableStatement
-				if (hasUntrackComment) {
-					return ts.visitEachChild(node, visitor, context); // Visit children but don't transform this node
-				}
+			// If this node is explicitly untracked, we just visit its children normally.
+			// No _order_ properties are added at this level or deeper, unless a child
+			// explicitly overrides with @xstate-track.
+			if (localEffectiveTrackingState === "untracked") {
+				// We still need to visit children to allow for nested 'track' comments to re-enable tracking
+				return ts.visitEachChild(node, visitor, context);
+			}
 
-				const newDeclarations: ts.VariableDeclaration[] = [];
-				let transformedAnyDeclaration = false;
+			// If we reach here, this node IS being tracked (either by inherited state or local @xstate-track)
+			const newProperties: ts.ObjectLiteralElementLike[] = [];
+			let statesProperty: ts.PropertyAssignment | undefined;
 
-				// Iterate through each declaration in the VariableStatement (e.g., `const x = 1, y = 2;`)
-				for (const declaration of node.declarationList.declarations) {
-					if (declaration.initializer) {
-						let shouldProcess = hasTrackComment; // Start with explicit comment status
-						let targetConfigObject: ts.ObjectLiteralExpression | undefined;
-						let isInsideCreateMachineCall = false;
-
-						// Case 1: Initializer is a CallExpression (potential `createMachine` call)
-						if (ts.isCallExpression(declaration.initializer)) {
-							if (isCreateMachineCallExpression(declaration.initializer)) {
-								// If it's a `createMachine` call and its first argument is an object literal
-								if (
-									declaration.initializer.arguments.length > 0 &&
-									ts.isObjectLiteralExpression(
-										declaration.initializer.arguments[0],
-									)
-								) {
-									targetConfigObject = declaration.initializer.arguments[0];
-									isInsideCreateMachineCall = true;
-									if (!shouldProcess) {
-										// Automatically enable processing if it's a createMachine call and no explicit track/untrack comment
-										shouldProcess = true;
-									}
-								}
-							}
-						}
-						// Case 2: Initializer is a plain ObjectLiteralExpression and `track` comment is present
-						else if (
-							hasTrackComment &&
-							ts.isObjectLiteralExpression(declaration.initializer)
-						) {
-							targetConfigObject = declaration.initializer;
-							// `shouldProcess` is already true here from `hasTrackComment`
-						}
-
-						// If the node should be processed and we have an object literal to work with
-						if (shouldProcess && targetConfigObject) {
-							const newConfigProperties: ts.ObjectLiteralElementLike[] = [];
-							let statesProperty: ts.PropertyAssignment | undefined;
-
-							// Find the 'states' property within the target object literal
-							for (const prop of targetConfigObject.properties) {
-								if (
-									ts.isPropertyAssignment(prop) &&
-									ts.isIdentifier(prop.name) &&
-									prop.name.text === "states" &&
-									ts.isObjectLiteralExpression(prop.initializer)
-								) {
-									statesProperty = prop; // Found the 'states' property
-								} else {
-									newConfigProperties.push(prop); // Keep other properties as they are
-								}
-							}
-
-							// Only proceed with transformation if a 'states' property was found,
-							// as `_order_` is specifically for state definitions within 'states' objects.
-							if (statesProperty) {
-								// Recursively process the initializer (value) of the 'states' property
-								const newStatesInitializer = processStatesObjectForOrder(
-									statesProperty.initializer as ts.ObjectLiteralExpression,
-									factory,
-								);
-								newConfigProperties.push(
-									factory.updatePropertyAssignment(
-										statesProperty,
-										statesProperty.name,
-										newStatesInitializer,
-									),
-								);
-
-								// Create the updated top-level config object
-								const transformedConfigObject =
-									factory.updateObjectLiteralExpression(
-										targetConfigObject,
-										newConfigProperties,
-									);
-
-								let updatedInitializer: ts.Expression;
-								if (
-									isInsideCreateMachineCall &&
-									ts.isCallExpression(declaration.initializer)
-								) {
-									updatedInitializer = factory.updateCallExpression(
-										declaration.initializer,
-										declaration.initializer.expression,
-										declaration.initializer.typeArguments,
-										[
-											transformedConfigObject,
-											...declaration.initializer.arguments.slice(1),
-										], // Replace first arg, keep others
-									);
-								} else {
-									updatedInitializer = transformedConfigObject;
-								}
-
-								const updatedDeclaration = factory.updateVariableDeclaration(
-									declaration,
-									declaration.name,
-									declaration.exclamationToken,
-									declaration.type,
-									updatedInitializer,
-								);
-								newDeclarations.push(updatedDeclaration);
-								transformedAnyDeclaration = true;
-							} else {
-								// No 'states' property found, keep original declaration
-								newDeclarations.push(declaration);
-							}
-						} else {
-							// No transformation needed for this declaration, keep original
-							newDeclarations.push(declaration);
-						}
-					} else {
-						// Declaration has no initializer, keep original
-						newDeclarations.push(declaration);
-					}
-				}
-
-				if (transformedAnyDeclaration) {
-					// Only update the VariableStatement if at least one declaration was modified
-					return factory.updateVariableStatement(
-						node,
-						node.modifiers,
-						factory.updateVariableDeclarationList(
-							node.declarationList,
-							newDeclarations, // Use the array containing all (original or updated) declarations
-						),
-					);
+			// First pass: Identify the 'states' property and visit other properties.
+			for (const prop of node.properties) {
+				if (
+					ts.isPropertyAssignment(prop) &&
+					ts.isIdentifier(prop.name) &&
+					prop.name.text === "states"
+				) {
+					statesProperty = prop;
+				} else {
+					// Recursively visit other properties, passing down the current effective tracking state.
+					// This ensures createMachine calls deeply nested within other properties (not states)
+					// are correctly picked up by the main visitor.
+					newProperties.push(ts.visitNode(prop, visitor) as ts.ObjectLiteralElementLike);
 				}
 			}
-			// For all other nodes, or if no transformation was applied to this VariableStatement,
-			// recursively visit their children
-			return ts.visitEachChild(node, visitor, context);
-		};
 
-		// Start the transformation by visiting the root of the source file
+			// Second pass: Process the 'states' property if found.
+			if (statesProperty && ts.isObjectLiteralExpression(statesProperty.initializer)) {
+				const newStatesProperties: ts.ObjectLiteralElementLike[] = [];
+				let order = 0;
+
+				for (const stateProp of statesProperty.initializer.properties) {
+					if (ts.isPropertyAssignment(stateProp)) {
+						const stateName = stateProp.name;
+
+						// Determine the tracking state for this *individual state's value object*.
+						// It inherits the `localEffectiveTrackingState` of its parent 'states' object.
+						let currentStateValueTrackingState: TrackingState =
+							localEffectiveTrackingState;
+
+						// Check for local overrides on the state's initializer (the object literal itself)
+						if (ts.isObjectLiteralExpression(stateProp.initializer)) {
+							if (
+								checkCommentsForTarget(
+									mainSourceFile,
+									stateProp.initializer,
+									"// @xstate-untrack",
+								)
+							) {
+								currentStateValueTrackingState = "untracked";
+							} else if (
+								checkCommentsForTarget(
+									mainSourceFile,
+									stateProp.initializer,
+									"// @xstate-track",
+								)
+							) {
+								currentStateValueTrackingState = "tracked";
+							}
+						}
+
+						let transformedStateInitializer: ts.Expression;
+
+						if (ts.isObjectLiteralExpression(stateProp.initializer)) {
+							// Recursively process the inner state object, passing down its determined tracking state.
+							transformedStateInitializer = insertOrderIntoStates(
+								mainSourceFile,
+								stateProp.initializer,
+								factory,
+								visitor,
+								context,
+								currentStateValueTrackingState, // Pass the specific tracking state for this inner object
+							);
+
+							// If this specific state *should* be tracked (not explicitly untracked),
+							// add the _order_ property for its *name* at this level.
+							if (currentStateValueTrackingState !== "untracked") {
+								transformedStateInitializer = factory.updateObjectLiteralExpression(
+									transformedStateInitializer as ts.ObjectLiteralExpression, // Should be ObjectLiteralExpression from recursive call
+									[
+										createOrderProperty(order),
+										...(
+											transformedStateInitializer as ts.ObjectLiteralExpression
+										).properties,
+									],
+								);
+							}
+						} else {
+							// If the initializer is not an object literal (e.g., string, identifier), just visit it normally.
+							transformedStateInitializer = ts.visitNode(
+								stateProp.initializer,
+								visitor,
+							) as ts.Expression;
+						}
+
+						newStatesProperties.push(
+							factory.updatePropertyAssignment(
+								stateProp,
+								stateName,
+								transformedStateInitializer,
+							),
+						);
+						order++;
+					} else {
+						// For other types of properties in 'states' (spread, shorthand), just visit them.
+						newStatesProperties.push(
+							ts.visitNode(stateProp, visitor) as ts.ObjectLiteralElementLike,
+						);
+					}
+				}
+
+				// Update the 'states' property with the newly processed state definitions.
+				newProperties.push(
+					factory.updatePropertyAssignment(
+						statesProperty,
+						statesProperty.name,
+						factory.updateObjectLiteralExpression(
+							statesProperty.initializer,
+							newStatesProperties,
+						),
+					),
+				);
+			}
+
+			// Return the updated object literal.
+			return factory.updateObjectLiteralExpression(node, newProperties);
+		}
+
+		/**
+		 * The main visitor function for traversing and transforming the AST.
+		 *
+		 * @param node The current AST node being visited.
+		 * @returns The transformed node, or the original node if no
+		 *   transformation is applied.
+		 */
+		function visitor(node: ts.Node): ts.Node {
+			const mainSourceFile = node.getSourceFile();
+
+			// Step 1: Check for explicit untrack comment that applies to this node or its direct statement/declaration parent.
+			// If untracked, visit children recursively but do NOT trigger `insertOrderIntoStates` for this node itself.
+			if (checkCommentsForTarget(mainSourceFile, node, "// @xstate-untrack")) {
+				return ts.visitEachChild(node, visitor, context);
+			}
+
+			let nodeToTransform: ts.ObjectLiteralExpression | undefined = undefined;
+			// This will store the node that *wraps* `nodeToTransform` if it's an argument (e.g., a CallExpression or ParenthesizedExpression)
+			let wrapperNodeToUpdate: ts.CallExpression | ts.ParenthesizedExpression | undefined =
+				undefined;
+
+			// Step 2: Determine if this node, or its argument, is the target for transformation.
+			// Case 2.1: `createMachine(...)` or `setup({}).createMachine(...)` calls.
+			if (ts.isCallExpression(node)) {
+				if (node.arguments.length > 0 && ts.isObjectLiteralExpression(node.arguments[0])) {
+					let isXStateMachineCall = false;
+
+					// Check for direct `createMachine` call
+					if (
+						ts.isIdentifier(node.expression) &&
+						node.expression.text === "createMachine"
+					) {
+						isXStateMachineCall = true;
+					}
+					// Check for `setup({}).createMachine` call
+					else if (
+						ts.isPropertyAccessExpression(node.expression) &&
+						ts.isIdentifier(node.expression.name) &&
+						node.expression.name.text === "createMachine" &&
+						ts.isCallExpression(node.expression.expression) &&
+						ts.isIdentifier(node.expression.expression.expression) &&
+						node.expression.expression.expression.text === "setup"
+					) {
+						isXStateMachineCall = true;
+					}
+
+					if (isXStateMachineCall) {
+						nodeToTransform = node.arguments[0];
+						wrapperNodeToUpdate = node; // The CallExpression needs to be updated.
+					}
+				}
+			}
+			// Case 2.2: Object literal explicitly marked with `// @xstate-track`.
+			else if (ts.isObjectLiteralExpression(node)) {
+				if (checkCommentsForTarget(mainSourceFile, node, "// @xstate-track")) {
+					nodeToTransform = node;
+					// No wrapper: this node itself is the one to be returned transformed.
+				}
+			}
+			// Case 2.3: Parenthesized expression containing an object literal, explicitly marked with `// @xstate-track` on the parenthesized expression itself.
+			else if (
+				ts.isParenthesizedExpression(node) &&
+				ts.isObjectLiteralExpression(node.expression)
+			) {
+				if (checkCommentsForTarget(mainSourceFile, node, "// @xstate-track")) {
+					nodeToTransform = node.expression;
+					wrapperNodeToUpdate = node; // The ParenthesizedExpression needs to be updated.
+				}
+			}
+
+			// Step 3: If a `nodeToTransform` was identified, process it.
+			if (nodeToTransform) {
+				// Perform the transformation on the identified object literal, starting with "tracked" state.
+				const transformedConfigObject = insertOrderIntoStates(
+					mainSourceFile,
+					nodeToTransform,
+					factory,
+					visitor,
+					context,
+					"tracked", // Start with "tracked" because this path means it's explicitly tracked or auto-detected.
+				);
+
+				// Update the wrapper node if it exists, otherwise return the transformed object literal directly.
+				if (wrapperNodeToUpdate) {
+					if (ts.isCallExpression(wrapperNodeToUpdate)) {
+						return factory.updateCallExpression(
+							wrapperNodeToUpdate,
+							wrapperNodeToUpdate.expression,
+							wrapperNodeToUpdate.typeArguments,
+							[transformedConfigObject, ...wrapperNodeToUpdate.arguments.slice(1)], // Replace the first argument, keep others.
+						);
+					} else if (ts.isParenthesizedExpression(wrapperNodeToUpdate)) {
+						return factory.updateParenthesizedExpression(
+							wrapperNodeToUpdate,
+							transformedConfigObject,
+						);
+					}
+					// Fallback, though ideally this branch shouldn't be hit with correct type guards.
+					return ts.visitEachChild(node, visitor, context);
+				} else {
+					// If there's no wrapper, the node itself was the ObjectLiteralExpression to transform.
+					return transformedConfigObject;
+				}
+			}
+
+			// Step 4: If no specific transformation logic applied to this node, continue visiting children recursively.
+			return ts.visitEachChild(node, visitor, context);
+		}
+
+		// Apply the visitor to the entire source file.
 		return sourceFile => ts.visitNode(sourceFile, visitor) as ts.SourceFile;
 	};
 }
